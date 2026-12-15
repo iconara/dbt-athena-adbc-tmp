@@ -36,12 +36,9 @@ impl OperationOptions {
         option: &OptionStatement,
         value: &OptionValue,
     ) -> Result<bool> {
-        let OptionStatement::Other(key) = option else {
-            return Ok(false);
-        };
-        let slot = match key.as_str() {
-            OPTION_OPERATION => &mut self.operation,
-            OPTION_OPERATION_PAYLOAD => &mut self.payload,
+        let slot = match option {
+            OptionStatement::Other(key) if key == OPTION_OPERATION => &mut self.operation,
+            OptionStatement::Other(key) if key == OPTION_OPERATION_PAYLOAD => &mut self.payload,
             _ => return Ok(false),
         };
         let value = ErrorHelper::option_as_string(option, value).map_err(|e| e.to_adbc())?;
@@ -51,12 +48,9 @@ impl OperationOptions {
 
     /// The value of an operation option, or `None` for other options.
     pub(crate) fn try_get(&self, option: &OptionStatement) -> Option<Result<String>> {
-        let OptionStatement::Other(key) = option else {
-            return None;
-        };
-        let value = match key.as_str() {
-            OPTION_OPERATION => &self.operation,
-            OPTION_OPERATION_PAYLOAD => &self.payload,
+        let value = match option {
+            OptionStatement::Other(key) if key == OPTION_OPERATION => &self.operation,
+            OptionStatement::Other(key) if key == OPTION_OPERATION_PAYLOAD => &self.payload,
             _ => return None,
         };
         Some(

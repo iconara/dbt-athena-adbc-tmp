@@ -87,13 +87,14 @@ pub(crate) async fn run(clients: AwsClients, payload: Payload) -> Result<serde_j
             continue;
         }
         deleted_versions.push(version.id.clone());
-        let Some(location) = version.location.as_deref() else {
+        if !payload.delete_s3 {
             continue;
+        }
+        let location = match version.location.as_deref() {
+            Some(location) => location,
+            None => continue,
         };
-        if !payload.delete_s3
-            || kept_locations.contains(location)
-            || !deleted_locations.insert(location)
-        {
+        if kept_locations.contains(location) || !deleted_locations.insert(location) {
             continue;
         }
         let deleted = match S3Location::parse(location) {

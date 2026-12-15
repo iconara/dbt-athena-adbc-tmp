@@ -49,15 +49,21 @@ pub(crate) async fn run(clients: AwsClients, payload: Payload) -> Result<serde_j
                 .to_adbc());
         }
     };
-    let Some(table) = table else {
-        return Ok(json!({"table_found": false, "location": null, "deleted_objects": 0}));
+    let table = match table {
+        Some(table) => table,
+        None => {
+            return Ok(json!({"table_found": false, "location": null, "deleted_objects": 0}));
+        }
     };
     let location = table
         .storage_descriptor()
         .and_then(|sd| sd.location())
         .filter(|location| !location.is_empty());
-    let Some(location) = location else {
-        return Ok(json!({"table_found": true, "location": null, "deleted_objects": 0}));
+    let location = match location {
+        Some(location) => location,
+        None => {
+            return Ok(json!({"table_found": true, "location": null, "deleted_objects": 0}));
+        }
     };
     let deleted = delete_prefix(&clients.s3, &S3Location::parse(location)?).await?;
     Ok(json!({"table_found": true, "location": location, "deleted_objects": deleted}))
