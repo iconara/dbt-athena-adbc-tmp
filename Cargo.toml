@@ -1,0 +1,26 @@
+[package]
+name = "athena-dbt-v2-adapter"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "adbc_driver_athena_dbt"
+crate-type = ["lib", "cdylib"]
+
+[dependencies]
+adbc_driver_athena = { git = "https://github.com/adbc-drivers/amazon-athena", tag = "rust/v0.1.1" }
+adbc_core = "0.23.0"
+adbc_ffi = "0.23.0"
+adbc_driver_manager = "0.23.0"
+arrow-array = "58.1"
+arrow-schema = "58.1"
+aws-config = "1.12.0"
+aws-sdk-glue = { version = "1.185.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+tokio = { version = "1.50.0", features = ["rt", "rt-multi-thread"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+googletest = "0.14.4"
+rstest = "0.28"
