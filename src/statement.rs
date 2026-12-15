@@ -5,13 +5,83 @@ use adbc_driver_manager::ManagedStatement;
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::Schema;
 
+use crate::error::{invalid_arguments, invalid_state};
+use crate::operations;
+
+/// The statement option that selects a dbt operation, run in place of the
+/// statement's SQL. An empty value clears it.
+pub const OPTION_OPERATION: &str = "athena.dbt.operation";
+
+/// The statement option that holds the operation's JSON payload; `{}` when
+/// unset.
+pub const OPTION_OPERATION_PAYLOAD: &str = "athena.dbt.operation.payload";
+
+/// The operation options of a statement, kept apart from the statement so
+/// they can be tested without a connection.
+#[derive(Debug, Default)]
+pub(crate) struct OperationOptions {
+    operation: Option<String>,
+    payload: Option<String>,
+}
+
+impl OperationOptions {
+    /// Takes the option if it is one of the operation options.
+    pub(crate) fn try_set(&mut self, key: &OptionStatement, value: &OptionValue) -> Result<bool> {
+        let OptionStatement::Other(key) = key else {
+            return Ok(false);
+        };
+        let slot = match key.as_str() {
+            OPTION_OPERATION => &mut self.operation,
+            OPTION_OPERATION_PAYLOAD => &mut self.payload,
+            _ => return Ok(false),
+        };
+        let OptionValue::String(value) = value else {
+            return Err(invalid_arguments(format!("{key} must be a string")));
+        };
+        *slot = Some(value.clone()).filter(|v| !v.is_empty());
+        Ok(true)
+    }
+
+    /// The value of an operation option, or `None` for other options.
+    pub(crate) fn try_get(&self, key: &OptionStatement) -> Option<Result<String>> {
+        let OptionStatement::Other(key) = key else {
+            return None;
+        };
+        let value = match key.as_str() {
+            OPTION_OPERATION => &self.operation,
+            OPTION_OPERATION_PAYLOAD => &self.payload,
+            _ => return None,
+        };
+        Some(
+            value
+                .clone()
+                .ok_or_else(|| invalid_state(format!("{key} is not set"))),
+        )
+    }
+
+    /// The selected operation and its payload, if an operation is set.
+    pub(crate) fn selected(&self) -> Option<(&str, &str)> {
+        let operation = self.operation.as_deref()?;
+        Some((operation, self.payload.as_deref().unwrap_or("{}")))
+    }
+}
+
 pub struct DbtStatement {
     inner: ManagedStatement,
+    operation: OperationOptions,
 }
 
 impl DbtStatement {
     pub(crate) fn new(inner: ManagedStatement) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            operation: OperationOptions::default(),
+        }
+    }
+
+    fn run_operation(&self) -> Option<Result<serde_json::Value>> {
+        let (name, payload) = self.operation.selected()?;
+        Some(operations::run(name, payload))
     }
 }
 
@@ -19,10 +89,16 @@ impl Optionable for DbtStatement {
     type Option = OptionStatement;
 
     fn set_option(&mut self, key: Self::Option, value: OptionValue) -> Result<()> {
+        if self.operation.try_set(&key, &value)? {
+            return Ok(());
+        }
         self.inner.set_option(key, value)
     }
 
     fn get_option_string(&self, key: Self::Option) -> Result<String> {
+        if let Some(value) = self.operation.try_get(&key) {
+            return value;
+        }
         self.inner.get_option_string(key)
     }
 
@@ -49,14 +125,24 @@ impl Statement for DbtStatement {
     }
 
     fn execute(&mut self) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
-        self.inner.execute()
+        match self.run_operation() {
+            Some(result) => operations::result_reader(&result?),
+            None => self.inner.execute(),
+        }
     }
 
     fn execute_update(&mut self) -> Result<Option<i64>> {
-        self.inner.execute_update()
+        match self.run_operation() {
+            // An operation affects no rows of a result set.
+            Some(result) => result.map(|_| None),
+            None => self.inner.execute_update(),
+        }
     }
 
     fn execute_schema(&mut self) -> Result<Schema> {
+        if self.operation.selected().is_some() {
+            return Ok(operations::result_schema().as_ref().clone());
+        }
         self.inner.execute_schema()
     }
 
@@ -82,5 +168,109 @@ impl Statement for DbtStatement {
 
     fn cancel(&mut self) -> Result<()> {
         self.inner.cancel()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+    use rstest::rstest;
+
+    fn other(key: &str) -> OptionStatement {
+        OptionStatement::Other(key.into())
+    }
+
+    fn string(value: &str) -> OptionValue {
+        OptionValue::String(value.into())
+    }
+
+    #[gtest]
+    fn selects_nothing_by_default() {
+        expect_that!(OperationOptions::default().selected(), none());
+    }
+
+    #[gtest]
+    fn selects_the_operation_with_its_payload() -> googletest::Result<()> {
+        let mut options = OperationOptions::default();
+        options
+            .try_set(&other(OPTION_OPERATION), &string("clean_up_table"))
+            .or_fail()?;
+        options
+            .try_set(&other(OPTION_OPERATION_PAYLOAD), &string(r#"{"a":1}"#))
+            .or_fail()?;
+
+        expect_that!(
+            options.selected(),
+            some((eq("clean_up_table"), eq(r#"{"a":1}"#)))
+        );
+        Ok(())
+    }
+
+    #[gtest]
+    fn defaults_the_payload_to_an_empty_object() -> googletest::Result<()> {
+        let mut options = OperationOptions::default();
+        options
+            .try_set(&other(OPTION_OPERATION), &string("clean_up_table"))
+            .or_fail()?;
+
+        expect_that!(options.selected(), some((anything(), eq("{}"))));
+        Ok(())
+    }
+
+    #[gtest]
+    fn an_empty_value_clears_the_operation() -> googletest::Result<()> {
+        let mut options = OperationOptions::default();
+        options
+            .try_set(&other(OPTION_OPERATION), &string("clean_up_table"))
+            .or_fail()?;
+        options
+            .try_set(&other(OPTION_OPERATION), &string(""))
+            .or_fail()?;
+
+        expect_that!(options.selected(), none());
+        expect_that!(
+            options.try_get(&other(OPTION_OPERATION)),
+            some(err(anything()))
+        );
+        Ok(())
+    }
+
+    #[gtest]
+    fn reads_back_the_options() -> googletest::Result<()> {
+        let mut options = OperationOptions::default();
+        options
+            .try_set(&other(OPTION_OPERATION), &string("clean_up_table"))
+            .or_fail()?;
+
+        expect_that!(
+            options.try_get(&other(OPTION_OPERATION)),
+            some(ok(eq("clean_up_table")))
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::sql_option(other("athena.statement.output_location"))]
+    #[case::standard_option(OptionStatement::IngestMode)]
+    #[gtest]
+    fn leaves_other_options_to_the_athena_driver(
+        #[case] key: OptionStatement,
+    ) -> googletest::Result<()> {
+        let mut options = OperationOptions::default();
+
+        expect_that!(options.try_set(&key, &string("x")), ok(eq(&false)));
+        expect_that!(options.try_get(&key), none());
+        Ok(())
+    }
+
+    #[gtest]
+    fn rejects_a_non_string_value() {
+        let mut options = OperationOptions::default();
+
+        expect_that!(
+            options.try_set(&other(OPTION_OPERATION), &OptionValue::Int(1)),
+            err(anything())
+        );
     }
 }
