@@ -14,7 +14,9 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use serde::de::DeserializeOwned;
 
 use crate::aws::LazyAwsContext;
-use crate::error::{internal, invalid_arguments};
+use driverbase::error::ErrorHelper as _;
+
+use crate::error::ErrorHelper;
 
 /// The name of the column that holds an operation's JSON result.
 pub(crate) const RESULT_COLUMN: &str = "result";
@@ -36,16 +38,21 @@ pub(crate) fn run(name: &str, payload: &str, aws: &LazyAwsContext) -> Result<ser
             aws.get()?
                 .run(|clients| expire_glue_table_versions::run(clients, payload))
         }
-        _ => Err(invalid_arguments(format!(
-            "unknown dbt operation: {name:?}"
-        ))),
+        _ => Err(ErrorHelper::invalid_argument()
+            .context("run a dbt operation")
+            .format(format_args!("unknown operation {name:?}"))
+            .to_adbc()),
     }
 }
 
 /// Deserializes an operation's payload.
 pub(crate) fn parse_payload<T: DeserializeOwned>(name: &str, payload: &str) -> Result<T> {
-    serde_json::from_str(payload)
-        .map_err(|err| invalid_arguments(format!("invalid payload for {name}: {err}")))
+    serde_json::from_str(payload).map_err(|err| {
+        ErrorHelper::invalid_argument()
+            .context(format!("parse the payload of {name}"))
+            .message(err.to_string())
+            .to_adbc()
+    })
 }
 
 /// The schema of an operation's result: one non-null utf8 column.
@@ -63,8 +70,13 @@ pub(crate) fn result_reader(
 ) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
     let schema = result_schema();
     let column = StringArray::from(vec![result.to_string()]);
-    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(column)])
-        .map_err(|err| internal(format!("could not build the result: {err}")))?;
+    let batch =
+        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(column)]).map_err(|err| {
+            ErrorHelper::internal(driverbase::location!())
+                .context("build the result of a dbt operation")
+                .message(err.to_string())
+                .to_adbc()
+        })?;
     Ok(Box::new(RecordBatchIterator::new([Ok(batch)], schema)))
 }
 

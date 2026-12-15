@@ -2,7 +2,9 @@ use std::fmt;
 
 use adbc_core::error::Result;
 
-use crate::error::invalid_arguments;
+use driverbase::error::ErrorHelper as _;
+
+use crate::error::ErrorHelper;
 
 /// An `s3://bucket/prefix` location.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,12 +20,18 @@ impl S3Location {
             .strip_prefix("s3://")
             .or_else(|| uri.strip_prefix("s3a://"))
             .or_else(|| uri.strip_prefix("s3n://"))
-            .ok_or_else(|| invalid_arguments(format!("not an S3 location: {uri:?}")))?;
+            .ok_or_else(|| {
+                ErrorHelper::invalid_argument()
+                    .context(format!("parse the S3 location {uri:?}"))
+                    .message("the scheme is not s3://")
+                    .to_adbc()
+            })?;
         let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
         if bucket.is_empty() {
-            return Err(invalid_arguments(format!(
-                "S3 location without a bucket: {uri:?}"
-            )));
+            return Err(ErrorHelper::invalid_argument()
+                .context(format!("parse the S3 location {uri:?}"))
+                .message("the bucket is missing")
+                .to_adbc());
         }
         Ok(Self {
             bucket: bucket.to_string(),
@@ -37,9 +45,10 @@ impl S3Location {
     /// Fails when the prefix is empty, since that would be the whole bucket.
     pub(crate) fn directory_prefix(&self) -> Result<String> {
         if self.prefix.trim_matches('/').is_empty() {
-            return Err(invalid_arguments(format!(
-                "refusing to operate on the whole bucket: {self}"
-            )));
+            return Err(ErrorHelper::invalid_argument()
+                .context(format!("use {self} as a directory"))
+                .message("it is the whole bucket")
+                .to_adbc());
         }
         if self.prefix.ends_with('/') {
             Ok(self.prefix.clone())

@@ -8,7 +8,9 @@ use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::Schema;
 
 use crate::aws::LazyAwsContext;
-use crate::error::{invalid_arguments, invalid_state};
+use driverbase::error::ErrorHelper as _;
+
+use crate::error::ErrorHelper;
 use crate::operations;
 
 /// The statement option that selects a dbt operation, run in place of the
@@ -29,8 +31,12 @@ pub(crate) struct OperationOptions {
 
 impl OperationOptions {
     /// Takes the option if it is one of the operation options.
-    pub(crate) fn try_set(&mut self, key: &OptionStatement, value: &OptionValue) -> Result<bool> {
-        let OptionStatement::Other(key) = key else {
+    pub(crate) fn try_set(
+        &mut self,
+        option: &OptionStatement,
+        value: &OptionValue,
+    ) -> Result<bool> {
+        let OptionStatement::Other(key) = option else {
             return Ok(false);
         };
         let slot = match key.as_str() {
@@ -38,16 +44,14 @@ impl OperationOptions {
             OPTION_OPERATION_PAYLOAD => &mut self.payload,
             _ => return Ok(false),
         };
-        let OptionValue::String(value) = value else {
-            return Err(invalid_arguments(format!("{key} must be a string")));
-        };
-        *slot = Some(value.clone()).filter(|v| !v.is_empty());
+        let value = ErrorHelper::option_as_string(option, value).map_err(|e| e.to_adbc())?;
+        *slot = Some(value.to_string()).filter(|v| !v.is_empty());
         Ok(true)
     }
 
     /// The value of an operation option, or `None` for other options.
-    pub(crate) fn try_get(&self, key: &OptionStatement) -> Option<Result<String>> {
-        let OptionStatement::Other(key) = key else {
+    pub(crate) fn try_get(&self, option: &OptionStatement) -> Option<Result<String>> {
+        let OptionStatement::Other(key) = option else {
             return None;
         };
         let value = match key.as_str() {
@@ -58,7 +62,7 @@ impl OperationOptions {
         Some(
             value
                 .clone()
-                .ok_or_else(|| invalid_state(format!("{key} is not set"))),
+                .ok_or_else(|| ErrorHelper::get_unknown_option(option).to_adbc()),
         )
     }
 

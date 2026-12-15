@@ -19,7 +19,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::aws::{AwsClients, delete_prefix};
-use crate::error::{aws, invalid_arguments};
+use driverbase::error::ErrorHelper as _;
+
+use crate::error::ErrorHelper;
 use crate::s3_location::S3Location;
 
 pub(crate) const NAME: &str = "expire_glue_table_versions";
@@ -45,9 +47,10 @@ struct Version {
 
 pub(crate) async fn run(clients: AwsClients, payload: Payload) -> Result<serde_json::Value> {
     if payload.to_keep == 0 {
-        return Err(invalid_arguments(format!(
-            "{NAME}: to_keep must be at least 1, the current version"
-        )));
+        return Err(ErrorHelper::invalid_argument()
+            .context(format!("parse the payload of {NAME}"))
+            .message("to_keep must be at least 1, the current version")
+            .to_adbc());
     }
     let mut versions = list_versions(&clients.glue, &payload).await?;
     versions.sort_by_key(|v| std::cmp::Reverse(v.number));
@@ -73,7 +76,13 @@ pub(crate) async fn run(clients: AwsClients, payload: Payload) -> Result<serde_j
         if let Err(err) = deleted {
             errors.push(json!({
                 "version_id": version.id,
-                "message": aws(&format!("could not delete version {}", version.id), err).message,
+                "message": ErrorHelper::from_aws(err)
+                    .context(format!(
+                        "delete version {} of {}.{}",
+                        version.id, payload.database, payload.table
+                    ))
+                    .to_adbc()
+                    .message,
             }));
             continue;
         }
@@ -119,13 +128,12 @@ async fn list_versions(glue: &aws_sdk_glue::Client, payload: &Payload) -> Result
                 return Ok(Vec::new());
             }
             Err(err) => {
-                return Err(aws(
-                    &format!(
-                        "could not list the versions of {}.{}",
+                return Err(ErrorHelper::from_aws(err)
+                    .context(format!(
+                        "list the versions of {}.{}",
                         payload.database, payload.table
-                    ),
-                    err,
-                ));
+                    ))
+                    .to_adbc());
             }
         };
         for version in page.table_versions() {
@@ -136,12 +144,18 @@ async fn list_versions(glue: &aws_sdk_glue::Client, payload: &Payload) -> Result
 }
 
 fn parse_version(version: &TableVersion) -> Result<Version> {
-    let id = version
-        .version_id()
-        .ok_or_else(|| crate::error::io("Glue returned a table version without an ID"))?;
-    let number = id
-        .parse()
-        .map_err(|_| crate::error::io(format!("Glue returned a non-numeric version ID: {id:?}")))?;
+    let id = version.version_id().ok_or_else(|| {
+        ErrorHelper::invalid_data()
+            .context("read a Glue table version")
+            .message("the version has no ID")
+            .to_adbc()
+    })?;
+    let number = id.parse().map_err(|_| {
+        ErrorHelper::invalid_data()
+            .context("read a Glue table version")
+            .format(format_args!("the version ID {id:?} is not a number"))
+            .to_adbc()
+    })?;
     let location = version
         .table()
         .and_then(|t| t.storage_descriptor())

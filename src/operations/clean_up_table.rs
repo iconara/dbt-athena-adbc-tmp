@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::aws::{AwsClients, delete_prefix};
-use crate::error::aws;
+use crate::error::ErrorHelper;
 use crate::s3_location::S3Location;
 
 pub(crate) const NAME: &str = "clean_up_table";
@@ -44,10 +44,9 @@ pub(crate) async fn run(clients: AwsClients, payload: Payload) -> Result<serde_j
             None
         }
         Err(err) => {
-            return Err(aws(
-                &format!("could not get table {}.{}", payload.database, payload.table),
-                err,
-            ));
+            return Err(ErrorHelper::from_aws(err)
+                .context(format!("get table {}.{}", payload.database, payload.table))
+                .to_adbc());
         }
     };
     let Some(table) = table else {
@@ -192,8 +191,11 @@ mod tests {
     #[tokio::test]
     async fn reports_other_glue_errors() {
         let get_table = mock!(aws_sdk_glue::Client::get_table).then_error(|| {
-            GetTableError::InternalServiceException(
-                aws_sdk_glue::types::error::InternalServiceException::builder().build(),
+            GetTableError::generic(
+                aws_sdk_glue::error::ErrorMetadata::builder()
+                    .code("AccessDeniedException")
+                    .message("not allowed")
+                    .build(),
             )
         });
         let glue = mock_client!(aws_sdk_glue, [&get_table]);
@@ -203,9 +205,17 @@ mod tests {
 
         expect_that!(
             result,
-            err(field!(
-                adbc_core::error::Error.status,
-                eq(&adbc_core::error::Status::IO)
+            err(all!(
+                field!(
+                    adbc_core::error::Error.status,
+                    eq(&adbc_core::error::Status::Unauthorized)
+                ),
+                field!(
+                    adbc_core::error::Error.message,
+                    eq(
+                        "[athena] could not get table analytics.orders: AccessDeniedException: not allowed"
+                    )
+                )
             ))
         );
     }

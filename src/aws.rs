@@ -1,12 +1,14 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
-use adbc_core::error::Result;
+use adbc_core::error::{Result, Status};
 use aws_config::{BehaviorVersion, Region};
 use aws_sdk_s3::types::{Delete, ObjectIdentifier};
 use tokio::runtime::Runtime;
 
-use crate::error::{aws, internal, io};
+use driverbase::error::ErrorHelper as _;
+
+use crate::error::{ErrorHelper, status_for_error_code};
 use crate::s3_location::S3Location;
 
 /// The most keys one `DeleteObjects` request accepts.
@@ -38,10 +40,12 @@ impl LazyAwsContext {
     }
 
     pub(crate) fn get(&self) -> Result<Arc<AwsContext>> {
-        let mut context = self
-            .context
-            .lock()
-            .map_err(|_| internal("the AWS context lock is poisoned"))?;
+        let mut context = self.context.lock().map_err(|_| {
+            ErrorHelper::internal(driverbase::location!())
+                .context("create the AWS clients")
+                .message("the lock is poisoned")
+                .to_adbc()
+        })?;
         if let Some(context) = context.as_ref() {
             return Ok(Arc::clone(context));
         }
@@ -80,7 +84,12 @@ impl AwsContext {
             .thread_name("adbc-athena-dbt")
             .enable_all()
             .build()
-            .map_err(|err| internal(format!("could not start a tokio runtime: {err}")))?;
+            .map_err(|err| {
+                ErrorHelper::internal(driverbase::location!())
+                    .context("start a runtime for the AWS clients")
+                    .message(err.to_string())
+                    .to_adbc()
+            })?;
         let config = run_on(&runtime, async move {
             let mut loader = aws_config::defaults(BehaviorVersion::latest());
             if let Some(region) = region {
@@ -105,10 +114,12 @@ impl AwsContext {
         Fut: Future<Output = Result<T>> + Send + 'static,
         T: Send + 'static,
     {
-        let runtime = self
-            .runtime
-            .as_ref()
-            .ok_or_else(|| internal("the AWS runtime is shut down"))?;
+        let runtime = self.runtime.as_ref().ok_or_else(|| {
+            ErrorHelper::internal(driverbase::location!())
+                .context("run an AWS operation")
+                .message("the runtime is shut down")
+                .to_adbc()
+        })?;
         run_on(runtime, f(self.clients.clone()))
     }
 }
@@ -127,9 +138,12 @@ where
     runtime.spawn(async move {
         let _ = sender.send(future.await);
     });
-    receiver
-        .recv()
-        .map_err(|_| internal("an AWS operation stopped without a result"))?
+    receiver.recv().map_err(|_| {
+        ErrorHelper::internal(driverbase::location!())
+            .context("run an AWS operation")
+            .message("it stopped without a result")
+            .to_adbc()
+    })?
 }
 
 /// Deletes every object under `location`, treated as a directory: a location
@@ -148,7 +162,11 @@ pub(crate) async fn delete_prefix(s3: &aws_sdk_s3::Client, location: &S3Location
     let mut keys = Vec::new();
     let mut deleted = 0;
     while let Some(page) = pages.next().await {
-        let page = page.map_err(|err| aws(&format!("could not list {location}"), err))?;
+        let page = page.map_err(|err| {
+            ErrorHelper::from_aws(err)
+                .context(format!("list the objects under {location}"))
+                .to_adbc()
+        })?;
         keys.extend(
             page.contents()
                 .iter()
@@ -172,28 +190,48 @@ async fn delete_objects(s3: &aws_sdk_s3::Client, bucket: &str, keys: Vec<String>
         .into_iter()
         .map(|key| ObjectIdentifier::builder().key(key).build())
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|err| internal(format!("could not build a DeleteObjects request: {err}")))?;
+        .map_err(|err| {
+            ErrorHelper::internal(driverbase::location!())
+                .context("build a DeleteObjects request")
+                .message(err.to_string())
+                .to_adbc()
+        })?;
     let delete = Delete::builder()
         .set_objects(Some(objects))
         .quiet(true)
         .build()
-        .map_err(|err| internal(format!("could not build a DeleteObjects request: {err}")))?;
+        .map_err(|err| {
+            ErrorHelper::internal(driverbase::location!())
+                .context("build a DeleteObjects request")
+                .message(err.to_string())
+                .to_adbc()
+        })?;
     let output = s3
         .delete_objects()
         .bucket(bucket)
         .delete(delete)
         .send()
         .await
-        .map_err(|err| aws(&format!("could not delete objects in s3://{bucket}"), err))?;
+        .map_err(|err| {
+            ErrorHelper::from_aws(err)
+                .context(format!("delete objects in s3://{bucket}"))
+                .to_adbc()
+        })?;
     let errors = output.errors();
     if let Some(first) = errors.first() {
-        return Err(io(format!(
-            "could not delete {} of {count} objects in s3://{bucket}, first s3://{bucket}/{}: {} {}",
-            errors.len(),
-            first.key().unwrap_or_default(),
-            first.code().unwrap_or_default(),
-            first.message().unwrap_or_default(),
-        )));
+        let status = status_for_error_code(first.code()).unwrap_or(Status::IO);
+        return Err(ErrorHelper::status(status)
+            .context(format!(
+                "delete {} of {count} objects in s3://{bucket}",
+                errors.len()
+            ))
+            .format(format_args!(
+                "s3://{bucket}/{}: {}: {}",
+                first.key().unwrap_or_default(),
+                first.code().unwrap_or("unknown error"),
+                first.message().unwrap_or("(no message)"),
+            ))
+            .to_adbc());
     }
     Ok(count)
 }

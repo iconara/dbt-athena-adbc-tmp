@@ -43,8 +43,10 @@ The names and semantics follow dbt-athena's adapter methods.
   version that cannot be deleted is reported in `errors`, and the rest are
   still deleted.
 
-Errors: an unknown operation or an invalid payload gives `InvalidArguments`.
-An AWS error gives `IO`.
+Errors look like the Athena driver's: `[athena] could not <action>: <cause>`.
+An unknown operation or an invalid payload gives `InvalidArguments`. An AWS
+error gets its status from its error code, the same way the Athena driver
+does it, for example `AccessDeniedException` gives `Unauthorized`.
 
 ### Credentials
 

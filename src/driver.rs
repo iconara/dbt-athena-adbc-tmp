@@ -15,14 +15,14 @@ pub struct DbtDriver {
 
 impl DbtDriver {
     fn inner(&mut self) -> Result<&mut ManagedDriver> {
-        if self.inner.is_none() {
-            let init: FFI_AdbcDriverInitFunc = adbc_driver_athena::AdbcDriverAthenaInit;
-            self.inner = Some(ManagedDriver::load_static(&init, AdbcVersion::V110)?);
-        }
-        // Set above when it was missing.
-        self.inner
-            .as_mut()
-            .ok_or_else(|| crate::error::internal("the Athena driver is not loaded"))
+        let inner = match self.inner.take() {
+            Some(inner) => inner,
+            None => {
+                let init: FFI_AdbcDriverInitFunc = adbc_driver_athena::AdbcDriverAthenaInit;
+                ManagedDriver::load_static(&init, AdbcVersion::V110)?
+            }
+        };
+        Ok(self.inner.insert(inner))
     }
 }
 
