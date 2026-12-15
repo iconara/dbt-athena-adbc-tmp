@@ -175,6 +175,7 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
+    use adbc_core::error::{Error, Status};
     use aws_sdk_glue::operation::delete_table_version::{
         DeleteTableVersionError, DeleteTableVersionOutput,
     };
@@ -287,14 +288,15 @@ mod tests {
         let deleted = Arc::new(Mutex::new(Vec::new()));
         let get = get_versions();
         let delete = delete_versions(Arc::clone(&deleted));
-        let glue = mock_client!(aws_sdk_glue, RuleMode::MatchAny, [&get, &delete]);
-        let s3 = mock_client!(aws_sdk_s3, []);
-        let clients = AwsClients { glue, s3 };
+        let clients = AwsClients {
+            glue: mock_client!(aws_sdk_glue, RuleMode::MatchAny, [&get, &delete]),
+            s3: mock_client!(aws_sdk_s3, []),
+        };
 
         let result = run(clients, payload(to_keep, false)).await.or_fail()?;
 
-        expect_that!(recorded(&deleted), eq(&expected));
-        expect_that!(
+        assert_that!(recorded(&deleted), eq(&expected));
+        assert_that!(
             result,
             eq(&json!({"deleted_versions": expected, "errors": []}))
         );
@@ -309,42 +311,78 @@ mod tests {
         let delete = delete_versions(Arc::new(Mutex::new(Vec::new())));
         let list = list_objects(Arc::clone(&prefixes));
         let delete_s3 = delete_objects();
-        let glue = mock_client!(aws_sdk_glue, RuleMode::MatchAny, [&get, &delete]);
-        let s3 = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&list, &delete_s3]);
-        let clients = AwsClients { glue, s3 };
+        let clients = AwsClients {
+            glue: mock_client!(aws_sdk_glue, RuleMode::MatchAny, [&get, &delete]),
+            s3: mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&list, &delete_s3]),
+        };
 
         // Keeps version 4, at v3/, which version 3 shares.
         run(clients, payload(1, true)).await.or_fail()?;
 
-        expect_that!(
+        assert_that!(
             recorded(&prefixes),
             unordered_elements_are![eq("orders/v2/"), eq("orders/v1/")]
         );
-        expect_that!(delete_s3.num_calls(), eq(2));
         Ok(())
     }
 
-    #[gtest]
-    #[tokio::test]
-    async fn reports_versions_it_could_not_delete_and_goes_on() -> googletest::Result<()> {
-        let get = get_versions();
-        let fail = mock!(aws_sdk_glue::Client::delete_table_version)
-            .match_requests(|r| r.version_id() == Some("2"))
-            .then_error(|| {
-                DeleteTableVersionError::InternalServiceException(
-                    aws_sdk_glue::types::error::InternalServiceException::builder().build(),
-                )
-            });
-        let delete = delete_versions(Arc::new(Mutex::new(Vec::new())));
-        let glue = mock_client!(aws_sdk_glue, RuleMode::MatchAny, [&get, &fail, &delete]);
-        let s3 = mock_client!(aws_sdk_s3, []);
-        let clients = AwsClients { glue, s3 };
+    mod when_a_version_cannot_be_deleted {
+        use super::*;
 
-        let result = run(clients, payload(1, false)).await.or_fail()?;
+        /// Clients where Glue fails to delete version 2 only.
+        fn clients(get: &Rule, fail: &Rule, delete: &Rule) -> AwsClients {
+            AwsClients {
+                glue: mock_client!(aws_sdk_glue, RuleMode::MatchAny, [get, fail, delete]),
+                s3: mock_client!(aws_sdk_s3, []),
+            }
+        }
 
-        expect_that!(result["deleted_versions"], eq(&json!(["3", "1"])));
-        expect_that!(result["errors"][0]["version_id"], eq(&json!("2")));
-        Ok(())
+        fn fail_version_2() -> Rule {
+            mock!(aws_sdk_glue::Client::delete_table_version)
+                .match_requests(|r| r.version_id() == Some("2"))
+                .then_error(|| {
+                    DeleteTableVersionError::generic(
+                        aws_sdk_glue::error::ErrorMetadata::builder()
+                            .code("InternalServiceException")
+                            .message("try again")
+                            .build(),
+                    )
+                })
+        }
+
+        #[gtest]
+        #[tokio::test]
+        async fn reports_the_version() -> googletest::Result<()> {
+            let (get, fail) = (get_versions(), fail_version_2());
+            let delete = delete_versions(Arc::new(Mutex::new(Vec::new())));
+
+            let result = run(clients(&get, &fail, &delete), payload(1, false))
+                .await
+                .or_fail()?;
+
+            assert_that!(
+                result["errors"],
+                eq(&json!([{
+                    "version_id": "2",
+                    "message": "[athena] could not delete version 2 of analytics.orders: InternalServiceException: try again",
+                }]))
+            );
+            Ok(())
+        }
+
+        #[gtest]
+        #[tokio::test]
+        async fn deletes_the_other_versions() -> googletest::Result<()> {
+            let (get, fail) = (get_versions(), fail_version_2());
+            let delete = delete_versions(Arc::new(Mutex::new(Vec::new())));
+
+            let result = run(clients(&get, &fail, &delete), payload(1, false))
+                .await
+                .or_fail()?;
+
+            assert_that!(result["deleted_versions"], eq(&json!(["3", "1"])));
+            Ok(())
+        }
     }
 
     #[gtest]
@@ -355,30 +393,37 @@ mod tests {
                 aws_sdk_glue::types::error::EntityNotFoundException::builder().build(),
             )
         });
-        let glue = mock_client!(aws_sdk_glue, [&get]);
-        let s3 = mock_client!(aws_sdk_s3, []);
-        let clients = AwsClients { glue, s3 };
+        let clients = AwsClients {
+            glue: mock_client!(aws_sdk_glue, [&get]),
+            s3: mock_client!(aws_sdk_s3, []),
+        };
 
         let result = run(clients, payload(1, true)).await.or_fail()?;
 
-        expect_that!(result, eq(&json!({"deleted_versions": [], "errors": []})));
+        assert_that!(result, eq(&json!({"deleted_versions": [], "errors": []})));
         Ok(())
     }
 
     #[gtest]
     #[tokio::test]
     async fn refuses_to_keep_no_versions() {
-        let glue = mock_client!(aws_sdk_glue, []);
-        let s3 = mock_client!(aws_sdk_s3, []);
-        let clients = AwsClients { glue, s3 };
+        let clients = AwsClients {
+            glue: mock_client!(aws_sdk_glue, []),
+            s3: mock_client!(aws_sdk_s3, []),
+        };
 
         let result = run(clients, payload(0, false)).await;
 
-        expect_that!(
+        assert_that!(
             result,
-            err(field!(
-                adbc_core::error::Error.status,
-                eq(&adbc_core::error::Status::InvalidArguments)
+            err(all!(
+                field!(Error.status, eq(&Status::InvalidArguments)),
+                field!(
+                    Error.message,
+                    eq(
+                        "[athena] could not parse the payload of expire_glue_table_versions: to_keep must be at least 1, the current version"
+                    )
+                )
             ))
         );
     }

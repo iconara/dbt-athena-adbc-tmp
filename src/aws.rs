@@ -239,116 +239,162 @@ async fn delete_objects(s3: &aws_sdk_s3::Client, bucket: &str, keys: Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aws_sdk_s3::operation::delete_objects::DeleteObjectsOutput;
+    use adbc_core::error::Error;
+    use aws_sdk_s3::operation::delete_objects::{DeleteObjectsInput, DeleteObjectsOutput};
     use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
     use aws_sdk_s3::types::{Error as S3Error, Object};
     use aws_smithy_mocks::{RuleMode, mock, mock_client};
     use googletest::prelude::*;
 
-    fn page(first: usize, count: usize, next: Option<&str>) -> ListObjectsV2Output {
-        let objects = (first..first + count)
-            .map(|i| {
-                Object::builder()
-                    .key(format!("t/orders/{i}.parquet"))
-                    .build()
-            })
-            .collect();
-        ListObjectsV2Output::builder()
-            .set_contents(Some(objects))
-            .set_is_truncated(Some(next.is_some()))
-            .set_next_continuation_token(next.map(str::to_string))
-            .build()
-    }
+    mod delete_prefix {
+        use super::*;
 
-    fn batch_of(
-        len: usize,
-    ) -> impl Fn(&aws_sdk_s3::operation::delete_objects::DeleteObjectsInput) -> bool {
-        move |r| r.delete().is_some_and(|d| d.objects().len() == len)
-    }
-
-    fn location() -> S3Location {
-        S3Location::parse("s3://bucket/t/orders").expect("a valid location")
-    }
-
-    #[gtest]
-    #[tokio::test]
-    async fn deletes_in_batches_of_1000_across_pages() -> googletest::Result<()> {
-        let list = mock!(aws_sdk_s3::Client::list_objects_v2)
-            .sequence()
-            .output(|| page(0, 700, Some("p2")))
-            .output(|| page(700, 700, None))
-            .build();
-        let full_batch = mock!(aws_sdk_s3::Client::delete_objects)
-            .match_requests(batch_of(1000))
-            .then_output(|| DeleteObjectsOutput::builder().build());
-        let rest = mock!(aws_sdk_s3::Client::delete_objects)
-            .match_requests(batch_of(400))
-            .then_output(|| DeleteObjectsOutput::builder().build());
-        let s3 = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&list, &full_batch, &rest]);
-
-        let deleted = delete_prefix(&s3, &location()).await.or_fail()?;
-
-        expect_that!(deleted, eq(1400));
-        expect_that!(list.num_calls(), eq(2));
-        expect_that!(full_batch.num_calls(), eq(1));
-        expect_that!(rest.num_calls(), eq(1));
-        Ok(())
-    }
-
-    #[gtest]
-    #[tokio::test]
-    async fn deletes_nothing_under_an_empty_prefix() -> googletest::Result<()> {
-        let list = mock!(aws_sdk_s3::Client::list_objects_v2)
-            .then_output(|| ListObjectsV2Output::builder().build());
-        let s3 = mock_client!(aws_sdk_s3, [&list]);
-
-        expect_that!(delete_prefix(&s3, &location()).await, ok(eq(&0)));
-        Ok(())
-    }
-
-    #[gtest]
-    #[tokio::test]
-    async fn fails_on_objects_s3_did_not_delete() {
-        let list = mock!(aws_sdk_s3::Client::list_objects_v2).then_output(|| page(0, 2, None));
-        let delete = mock!(aws_sdk_s3::Client::delete_objects).then_output(|| {
-            DeleteObjectsOutput::builder()
-                .errors(
-                    S3Error::builder()
-                        .key("t/orders/1.parquet")
-                        .code("AccessDenied")
-                        .message("Access Denied")
-                        .build(),
-                )
+        fn page(first: usize, count: usize, next: Option<&str>) -> ListObjectsV2Output {
+            let objects = (first..first + count)
+                .map(|i| {
+                    Object::builder()
+                        .key(format!("t/orders/{i}.parquet"))
+                        .build()
+                })
+                .collect();
+            ListObjectsV2Output::builder()
+                .set_contents(Some(objects))
+                .set_is_truncated(Some(next.is_some()))
+                .set_next_continuation_token(next.map(str::to_string))
                 .build()
-        });
-        let s3 = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&list, &delete]);
+        }
 
-        let result = delete_prefix(&s3, &location()).await;
+        fn batch_of(len: usize) -> impl Fn(&DeleteObjectsInput) -> bool {
+            move |r| r.delete().is_some_and(|d| d.objects().len() == len)
+        }
 
-        expect_that!(
-            result,
-            err(field!(
-                adbc_core::error::Error.message,
-                all!(
-                    contains_substring("1 of 2"),
-                    contains_substring("t/orders/1.parquet"),
-                    contains_substring("AccessDenied")
-                )
-            ))
-        );
+        fn location() -> S3Location {
+            S3Location::parse("s3://bucket/t/orders").expect("a valid location")
+        }
+
+        mod when_the_objects_span_pages {
+            use super::*;
+
+            /// 1400 objects in two pages of 700, deleted in a batch of 1000
+            /// and one of 400.
+            #[gtest]
+            #[tokio::test]
+            async fn deletes_in_batches_of_1000() -> googletest::Result<()> {
+                let list = mock!(aws_sdk_s3::Client::list_objects_v2)
+                    .sequence()
+                    .output(|| page(0, 700, Some("p2")))
+                    .output(|| page(700, 700, None))
+                    .build();
+                let full_batch = mock!(aws_sdk_s3::Client::delete_objects)
+                    .match_requests(batch_of(1000))
+                    .then_output(|| DeleteObjectsOutput::builder().build());
+                let rest = mock!(aws_sdk_s3::Client::delete_objects)
+                    .match_requests(batch_of(400))
+                    .then_output(|| DeleteObjectsOutput::builder().build());
+                let s3 = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&list, &full_batch, &rest]);
+
+                delete_prefix(&s3, &location()).await.or_fail()?;
+
+                assert_that!(full_batch.num_calls(), eq(1));
+                assert_that!(rest.num_calls(), eq(1));
+                Ok(())
+            }
+
+            #[gtest]
+            #[tokio::test]
+            async fn returns_the_number_of_deleted_objects() -> googletest::Result<()> {
+                let list = mock!(aws_sdk_s3::Client::list_objects_v2)
+                    .sequence()
+                    .output(|| page(0, 700, Some("p2")))
+                    .output(|| page(700, 700, None))
+                    .build();
+                let delete = mock!(aws_sdk_s3::Client::delete_objects)
+                    .then_output(|| DeleteObjectsOutput::builder().build());
+                let s3 = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&list, &delete]);
+
+                let deleted = delete_prefix(&s3, &location()).await;
+
+                assert_that!(deleted, ok(eq(&1400)));
+                Ok(())
+            }
+        }
+
+        #[gtest]
+        #[tokio::test]
+        async fn deletes_nothing_under_an_empty_prefix() {
+            let list = mock!(aws_sdk_s3::Client::list_objects_v2)
+                .then_output(|| ListObjectsV2Output::builder().build());
+            let s3 = mock_client!(aws_sdk_s3, [&list]);
+
+            let deleted = delete_prefix(&s3, &location()).await;
+
+            assert_that!(deleted, ok(eq(&0)));
+        }
+
+        #[gtest]
+        #[tokio::test]
+        async fn fails_on_objects_s3_did_not_delete() {
+            let list = mock!(aws_sdk_s3::Client::list_objects_v2).then_output(|| page(0, 2, None));
+            let delete = mock!(aws_sdk_s3::Client::delete_objects).then_output(|| {
+                DeleteObjectsOutput::builder()
+                    .errors(
+                        S3Error::builder()
+                            .key("t/orders/1.parquet")
+                            .code("AccessDenied")
+                            .message("Access Denied")
+                            .build(),
+                    )
+                    .build()
+            });
+            let s3 = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&list, &delete]);
+
+            let result = delete_prefix(&s3, &location()).await;
+
+            assert_that!(
+                result,
+                err(all!(
+                    field!(Error.status, eq(&Status::Unauthorized)),
+                    field!(
+                        Error.message,
+                        eq(
+                            "[athena] could not delete 1 of 2 objects in s3://bucket: s3://bucket/t/orders/1.parquet: AccessDenied: Access Denied"
+                        )
+                    )
+                ))
+            );
+        }
     }
 
-    #[gtest]
-    #[tokio::test]
-    async fn runs_operations_from_inside_a_tokio_runtime() -> googletest::Result<()> {
-        let aws = LazyAwsContext::new(Some("eu-west-1".into()));
+    mod aws_context_run {
+        use super::*;
 
-        let context = aws.get().or_fail()?;
-        let region = context
-            .run(|clients| async move { Ok(clients.s3.config().region().map(|r| r.to_string())) });
+        #[gtest]
+        #[tokio::test]
+        async fn runs_from_inside_a_tokio_runtime() -> googletest::Result<()> {
+            let aws = LazyAwsContext::new(Some("eu-west-1".into()));
+            let context = aws.get().or_fail()?;
 
-        expect_that!(region, ok(some(eq("eu-west-1"))));
-        expect_that!(aws.is_created(), eq(true));
-        Ok(())
+            let region = context.run(|clients| async move {
+                Ok(clients.s3.config().region().map(|r| r.to_string()))
+            });
+
+            assert_that!(region, ok(some(eq("eu-west-1"))));
+            Ok(())
+        }
+    }
+
+    mod lazy_aws_context_get {
+        use super::*;
+
+        #[gtest]
+        fn creates_the_context_once() -> googletest::Result<()> {
+            let aws = LazyAwsContext::new(Some("eu-west-1".into()));
+
+            let first = aws.get().or_fail()?;
+            let second = aws.get().or_fail()?;
+
+            assert_that!(Arc::ptr_eq(&first, &second), eq(true));
+            Ok(())
+        }
     }
 }

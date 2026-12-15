@@ -67,56 +67,106 @@ impl fmt::Display for S3Location {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use adbc_core::error::{Error, Status};
     use googletest::prelude::*;
     use rstest::rstest;
 
-    #[gtest]
-    fn parses_bucket_and_prefix() -> googletest::Result<()> {
-        let location = S3Location::parse("s3://bucket/tables/orders").or_fail()?;
+    mod parse {
+        use super::*;
 
-        expect_that!(location.bucket, eq("bucket"));
-        expect_that!(location.prefix, eq("tables/orders"));
-        expect_that!(location.directory_prefix(), ok(eq("tables/orders/")));
-        Ok(())
+        #[gtest]
+        fn takes_the_bucket_from_the_host() -> googletest::Result<()> {
+            let location = S3Location::parse("s3://bucket/tables/orders").or_fail()?;
+
+            assert_that!(location.bucket, eq("bucket"));
+            Ok(())
+        }
+
+        #[gtest]
+        fn takes_the_prefix_from_the_path() -> googletest::Result<()> {
+            let location = S3Location::parse("s3://bucket/tables/orders").or_fail()?;
+
+            assert_that!(location.prefix, eq("tables/orders"));
+            Ok(())
+        }
+
+        #[rstest]
+        #[case("s3a://bucket/p")]
+        #[case("s3n://bucket/p")]
+        #[gtest]
+        fn accepts_a_hadoop_scheme(#[case] uri: &str) {
+            assert_that!(
+                S3Location::parse(uri),
+                ok(field!(S3Location.bucket, eq("bucket")))
+            );
+        }
+
+        #[rstest]
+        #[case::other_scheme("https://bucket/key")]
+        #[case::no_scheme("bucket/key")]
+        #[gtest]
+        fn rejects_a_location_that_is_not_s3(#[case] uri: &str) {
+            assert_that!(
+                S3Location::parse(uri),
+                err(all!(
+                    field!(Error.status, eq(&Status::InvalidArguments)),
+                    field!(Error.message, ends_with("the scheme is not s3://"))
+                ))
+            );
+        }
+
+        #[gtest]
+        fn rejects_a_location_without_a_bucket() {
+            assert_that!(
+                S3Location::parse("s3:///key"),
+                err(all!(
+                    field!(Error.status, eq(&Status::InvalidArguments)),
+                    field!(
+                        Error.message,
+                        eq(
+                            r#"[athena] could not parse the S3 location "s3:///key": the bucket is missing"#
+                        )
+                    )
+                ))
+            );
+        }
     }
 
-    #[gtest]
-    fn keeps_a_trailing_slash() -> googletest::Result<()> {
-        let location = S3Location::parse("s3://bucket/tables/orders/").or_fail()?;
+    mod directory_prefix {
+        use super::*;
 
-        expect_that!(location.directory_prefix(), ok(eq("tables/orders/")));
-        Ok(())
-    }
+        #[gtest]
+        fn appends_a_slash() -> googletest::Result<()> {
+            let location = S3Location::parse("s3://bucket/tables/orders").or_fail()?;
 
-    #[rstest]
-    #[case("s3a://bucket/p")]
-    #[case("s3n://bucket/p")]
-    #[gtest]
-    fn accepts_hadoop_schemes(#[case] uri: &str) {
-        expect_that!(
-            S3Location::parse(uri),
-            ok(field!(S3Location.bucket, eq("bucket")))
-        );
-    }
+            assert_that!(location.directory_prefix(), ok(eq("tables/orders/")));
+            Ok(())
+        }
 
-    #[rstest]
-    #[case::other_scheme("https://bucket/key")]
-    #[case::no_bucket("s3:///key")]
-    #[case::no_scheme("bucket/key")]
-    #[gtest]
-    fn rejects_what_is_not_an_s3_location(#[case] uri: &str) {
-        expect_that!(S3Location::parse(uri), err(anything()));
-    }
+        #[gtest]
+        fn keeps_a_trailing_slash() -> googletest::Result<()> {
+            let location = S3Location::parse("s3://bucket/tables/orders/").or_fail()?;
 
-    #[rstest]
-    #[case("s3://bucket")]
-    #[case("s3://bucket/")]
-    #[case("s3://bucket//")]
-    #[gtest]
-    fn refuses_the_bucket_root(#[case] uri: &str) -> googletest::Result<()> {
-        let location = S3Location::parse(uri).or_fail()?;
+            assert_that!(location.directory_prefix(), ok(eq("tables/orders/")));
+            Ok(())
+        }
 
-        expect_that!(location.directory_prefix(), err(anything()));
-        Ok(())
+        #[rstest]
+        #[case("s3://bucket")]
+        #[case("s3://bucket/")]
+        #[case("s3://bucket//")]
+        #[gtest]
+        fn refuses_the_bucket_root(#[case] uri: &str) -> googletest::Result<()> {
+            let location = S3Location::parse(uri).or_fail()?;
+
+            assert_that!(
+                location.directory_prefix(),
+                err(all!(
+                    field!(Error.status, eq(&Status::InvalidArguments)),
+                    field!(Error.message, ends_with("it is the whole bucket"))
+                ))
+            );
+            Ok(())
+        }
     }
 }

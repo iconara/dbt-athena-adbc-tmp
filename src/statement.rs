@@ -177,6 +177,7 @@ impl Statement for DbtStatement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use adbc_core::error::{Error, Status};
     use googletest::prelude::*;
     use rstest::rstest;
 
@@ -188,92 +189,119 @@ mod tests {
         OptionValue::String(value.into())
     }
 
-    #[gtest]
-    fn selects_nothing_by_default() {
-        expect_that!(OperationOptions::default().selected(), none());
-    }
-
-    #[gtest]
-    fn selects_the_operation_with_its_payload() -> googletest::Result<()> {
+    /// Options with `clean_up_table` selected and no payload.
+    fn with_operation() -> googletest::Result<OperationOptions> {
         let mut options = OperationOptions::default();
         options
             .try_set(&other(OPTION_OPERATION), &string("clean_up_table"))
             .or_fail()?;
-        options
-            .try_set(&other(OPTION_OPERATION_PAYLOAD), &string(r#"{"a":1}"#))
-            .or_fail()?;
-
-        expect_that!(
-            options.selected(),
-            some((eq("clean_up_table"), eq(r#"{"a":1}"#)))
-        );
-        Ok(())
+        Ok(options)
     }
 
-    #[gtest]
-    fn defaults_the_payload_to_an_empty_object() -> googletest::Result<()> {
-        let mut options = OperationOptions::default();
-        options
-            .try_set(&other(OPTION_OPERATION), &string("clean_up_table"))
-            .or_fail()?;
+    mod selected {
+        use super::*;
 
-        expect_that!(options.selected(), some((anything(), eq("{}"))));
-        Ok(())
+        #[gtest]
+        fn selects_nothing_by_default() {
+            assert_that!(OperationOptions::default().selected(), none());
+        }
+
+        #[gtest]
+        fn selects_the_operation_with_its_payload() -> googletest::Result<()> {
+            let mut options = with_operation()?;
+            options
+                .try_set(&other(OPTION_OPERATION_PAYLOAD), &string(r#"{"a":1}"#))
+                .or_fail()?;
+
+            assert_that!(
+                options.selected(),
+                some((eq("clean_up_table"), eq(r#"{"a":1}"#)))
+            );
+            Ok(())
+        }
+
+        #[gtest]
+        fn defaults_the_payload_to_an_empty_object() -> googletest::Result<()> {
+            let options = with_operation()?;
+
+            assert_that!(options.selected(), some((anything(), eq("{}"))));
+            Ok(())
+        }
+
+        #[gtest]
+        fn selects_nothing_once_the_operation_is_cleared() -> googletest::Result<()> {
+            let mut options = with_operation()?;
+            options
+                .try_set(&other(OPTION_OPERATION), &string(""))
+                .or_fail()?;
+
+            assert_that!(options.selected(), none());
+            Ok(())
+        }
     }
 
-    #[gtest]
-    fn an_empty_value_clears_the_operation() -> googletest::Result<()> {
-        let mut options = OperationOptions::default();
-        options
-            .try_set(&other(OPTION_OPERATION), &string("clean_up_table"))
-            .or_fail()?;
-        options
-            .try_set(&other(OPTION_OPERATION), &string(""))
-            .or_fail()?;
+    mod try_set {
+        use super::*;
 
-        expect_that!(options.selected(), none());
-        expect_that!(
-            options.try_get(&other(OPTION_OPERATION)),
-            some(err(anything()))
-        );
-        Ok(())
+        #[rstest]
+        #[case::athena_option(other("athena.statement.output_location"))]
+        #[case::standard_option(OptionStatement::IngestMode)]
+        #[gtest]
+        fn leaves_other_options_to_the_athena_driver(#[case] key: OptionStatement) {
+            let mut options = OperationOptions::default();
+
+            assert_that!(options.try_set(&key, &string("x")), ok(eq(&false)));
+        }
+
+        #[gtest]
+        fn rejects_a_value_that_is_not_a_string() {
+            let mut options = OperationOptions::default();
+
+            assert_that!(
+                options.try_set(&other(OPTION_OPERATION), &OptionValue::Int(1)),
+                err(all!(
+                    field!(Error.status, eq(&Status::InvalidArguments)),
+                    field!(Error.message, ends_with("must be a string"))
+                ))
+            );
+        }
     }
 
-    #[gtest]
-    fn reads_back_the_options() -> googletest::Result<()> {
-        let mut options = OperationOptions::default();
-        options
-            .try_set(&other(OPTION_OPERATION), &string("clean_up_table"))
-            .or_fail()?;
+    mod try_get {
+        use super::*;
 
-        expect_that!(
-            options.try_get(&other(OPTION_OPERATION)),
-            some(ok(eq("clean_up_table")))
-        );
-        Ok(())
-    }
+        #[gtest]
+        fn returns_the_operation() -> googletest::Result<()> {
+            let options = with_operation()?;
 
-    #[rstest]
-    #[case::sql_option(other("athena.statement.output_location"))]
-    #[case::standard_option(OptionStatement::IngestMode)]
-    #[gtest]
-    fn leaves_other_options_to_the_athena_driver(
-        #[case] key: OptionStatement,
-    ) -> googletest::Result<()> {
-        let mut options = OperationOptions::default();
+            assert_that!(
+                options.try_get(&other(OPTION_OPERATION)),
+                some(ok(eq("clean_up_table")))
+            );
+            Ok(())
+        }
 
-        expect_that!(options.try_set(&key, &string("x")), ok(eq(&false)));
-        expect_that!(options.try_get(&key), none());
-        Ok(())
-    }
+        #[gtest]
+        fn reports_an_unset_option_as_unknown() {
+            let options = OperationOptions::default();
 
-    #[gtest]
-    fn rejects_a_non_string_value() {
-        let mut options = OperationOptions::default();
+            assert_that!(
+                options.try_get(&other(OPTION_OPERATION_PAYLOAD)),
+                some(err(all!(
+                    field!(Error.status, eq(&Status::NotFound)),
+                    field!(Error.message, contains_substring("unknown option"))
+                )))
+            );
+        }
 
-        expect_that!(
-            options.try_set(&other(OPTION_OPERATION), &OptionValue::Int(1)),
-            err(anything())
-        );
+        #[rstest]
+        #[case::athena_option(other("athena.statement.output_location"))]
+        #[case::standard_option(OptionStatement::IngestMode)]
+        #[gtest]
+        fn leaves_other_options_to_the_athena_driver(#[case] key: OptionStatement) {
+            let options = OperationOptions::default();
+
+            assert_that!(options.try_get(&key), none());
+        }
     }
 }

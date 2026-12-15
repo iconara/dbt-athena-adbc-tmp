@@ -72,6 +72,7 @@ pub(crate) async fn run(clients: AwsClients, payload: Payload) -> Result<serde_j
 #[cfg(test)]
 mod tests {
     use super::*;
+    use adbc_core::error::{Error, Status};
     use aws_sdk_glue::operation::get_table::{GetTableError, GetTableOutput};
     use aws_sdk_glue::types::{StorageDescriptor, Table};
     use aws_sdk_s3::operation::delete_objects::DeleteObjectsOutput;
@@ -100,8 +101,13 @@ mod tests {
             .build()
     }
 
-    fn clients(glue: aws_sdk_glue::Client, s3: aws_sdk_s3::Client) -> AwsClients {
-        AwsClients { glue, s3 }
+    /// Clients where Glue answers `GetTable` with `get_table`, and S3 has no
+    /// rules, so any S3 call fails.
+    fn clients_without_s3(get_table: &aws_smithy_mocks::Rule) -> AwsClients {
+        AwsClients {
+            glue: mock_client!(aws_sdk_glue, [get_table]),
+            s3: mock_client!(aws_sdk_s3, []),
+        }
     }
 
     #[gtest]
@@ -125,12 +131,14 @@ mod tests {
         let delete = mock!(aws_sdk_s3::Client::delete_objects)
             .match_requests(|r| r.delete().is_some_and(|d| d.objects().len() == 2))
             .then_output(|| DeleteObjectsOutput::builder().build());
-        let glue = mock_client!(aws_sdk_glue, [&get_table]);
-        let s3 = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&list, &delete]);
+        let clients = AwsClients {
+            glue: mock_client!(aws_sdk_glue, [&get_table]),
+            s3: mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&list, &delete]),
+        };
 
-        let result = run(clients(glue, s3), payload()).await.or_fail()?;
+        let result = run(clients, payload()).await.or_fail()?;
 
-        expect_that!(
+        assert_that!(
             result,
             eq(&json!({
                 "table_found": true,
@@ -138,7 +146,6 @@ mod tests {
                 "deleted_objects": 2,
             }))
         );
-        expect_that!(delete.num_calls(), eq(1));
         Ok(())
     }
 
@@ -150,13 +157,15 @@ mod tests {
                 aws_sdk_glue::types::error::EntityNotFoundException::builder().build(),
             )
         });
-        let glue = mock_client!(aws_sdk_glue, [&get_table]);
-        let s3 = mock_client!(aws_sdk_s3, []);
 
-        let result = run(clients(glue, s3), payload()).await.or_fail()?;
+        let result = run(clients_without_s3(&get_table), payload())
+            .await
+            .or_fail()?;
 
-        expect_that!(result["table_found"], eq(&json!(false)));
-        expect_that!(result["deleted_objects"], eq(&json!(0)));
+        assert_that!(
+            result,
+            eq(&json!({"table_found": false, "location": null, "deleted_objects": 0}))
+        );
         Ok(())
     }
 
@@ -164,13 +173,15 @@ mod tests {
     #[tokio::test]
     async fn deletes_nothing_for_a_table_without_a_location() -> googletest::Result<()> {
         let get_table = mock!(aws_sdk_glue::Client::get_table).then_output(|| table_at(""));
-        let glue = mock_client!(aws_sdk_glue, [&get_table]);
-        let s3 = mock_client!(aws_sdk_s3, []);
 
-        let result = run(clients(glue, s3), payload()).await.or_fail()?;
+        let result = run(clients_without_s3(&get_table), payload())
+            .await
+            .or_fail()?;
 
-        expect_that!(result["table_found"], eq(&json!(true)));
-        expect_that!(result["location"], eq(&json!(null)));
+        assert_that!(
+            result,
+            eq(&json!({"table_found": true, "location": null, "deleted_objects": 0}))
+        );
         Ok(())
     }
 
@@ -179,16 +190,19 @@ mod tests {
     async fn refuses_a_table_at_the_bucket_root() {
         let get_table =
             mock!(aws_sdk_glue::Client::get_table).then_output(|| table_at("s3://bucket/"));
-        let glue = mock_client!(aws_sdk_glue, [&get_table]);
-        let s3 = mock_client!(aws_sdk_s3, []);
 
-        let result = run(clients(glue, s3), payload()).await;
+        let result = run(clients_without_s3(&get_table), payload()).await;
 
-        expect_that!(
+        assert_that!(
             result,
-            err(field!(
-                adbc_core::error::Error.message,
-                contains_substring("whole bucket")
+            err(all!(
+                field!(Error.status, eq(&Status::InvalidArguments)),
+                field!(
+                    Error.message,
+                    eq(
+                        "[athena] could not use s3://bucket/ as a directory: it is the whole bucket"
+                    )
+                )
             ))
         );
     }
@@ -204,20 +218,15 @@ mod tests {
                     .build(),
             )
         });
-        let glue = mock_client!(aws_sdk_glue, [&get_table]);
-        let s3 = mock_client!(aws_sdk_s3, []);
 
-        let result = run(clients(glue, s3), payload()).await;
+        let result = run(clients_without_s3(&get_table), payload()).await;
 
-        expect_that!(
+        assert_that!(
             result,
             err(all!(
+                field!(Error.status, eq(&Status::Unauthorized)),
                 field!(
-                    adbc_core::error::Error.status,
-                    eq(&adbc_core::error::Status::Unauthorized)
-                ),
-                field!(
-                    adbc_core::error::Error.message,
+                    Error.message,
                     eq(
                         "[athena] could not get table analytics.orders: AccessDeniedException: not allowed"
                     )

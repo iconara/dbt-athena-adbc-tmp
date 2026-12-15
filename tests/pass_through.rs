@@ -4,6 +4,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, reason = "a test file")]
 
+use adbc_core::error::{Error, Status};
 use adbc_core::options::{AdbcVersion, OptionDatabase, OptionValue};
 use adbc_core::{Driver, Optionable};
 use adbc_driver_athena_dbt::AdbcDriverAthenaDbtInit;
@@ -31,7 +32,7 @@ fn value_of(database: &ManagedDatabase, key: &str) -> adbc_core::error::Result<S
 
 #[rstest]
 #[gtest]
-fn database_options_reach_the_athena_driver(mut driver: ManagedDriver) -> Result<()> {
+fn passes_database_options_to_the_athena_driver(mut driver: ManagedDriver) -> Result<()> {
     let database = driver
         .new_database_with_opts([
             option("athena.aws.region", "eu-west-1"),
@@ -39,18 +40,24 @@ fn database_options_reach_the_athena_driver(mut driver: ManagedDriver) -> Result
         ])
         .or_fail()?;
 
-    expect_that!(
+    assert_that!(
         value_of(&database, "athena.aws.region"),
         ok(eq("eu-west-1"))
     );
-    expect_that!(value_of(&database, "athena.work_group"), ok(eq("dbt")));
+    assert_that!(value_of(&database, "athena.work_group"), ok(eq("dbt")));
     Ok(())
 }
 
 #[rstest]
 #[gtest]
-fn the_athena_driver_validates_options(mut driver: ManagedDriver) {
+fn reports_the_athena_driver_rejecting_an_option(mut driver: ManagedDriver) {
     let database = driver.new_database_with_opts([option("athena.unknown_option", "x")]);
 
-    expect_that!(database.map(|_| ()), err(anything()));
+    assert_that!(
+        database.map(|_| ()),
+        err(all!(
+            field!(Error.status, eq(&Status::NotImplemented)),
+            field!(Error.message, contains_substring("athena.unknown_option"))
+        ))
+    );
 }

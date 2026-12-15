@@ -83,39 +83,86 @@ pub(crate) fn result_reader(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use adbc_core::error::{Error, Status};
     use googletest::prelude::*;
     use serde_json::json;
 
-    #[gtest]
-    fn rejects_an_unknown_operation() {
-        let error = run("no_such_operation", "{}", &LazyAwsContext::new(None)).unwrap_err();
+    mod run {
+        use super::*;
 
-        expect_that!(error.status, eq(adbc_core::error::Status::InvalidArguments));
-        expect_that!(error.message, contains_substring("no_such_operation"));
+        #[gtest]
+        fn rejects_an_unknown_operation() {
+            let result = run("no_such_operation", "{}", &LazyAwsContext::new(None));
+
+            assert_that!(
+                result,
+                err(all!(
+                    field!(Error.status, eq(&Status::InvalidArguments)),
+                    field!(
+                        Error.message,
+                        eq(
+                            r#"[athena] could not run a dbt operation: unknown operation "no_such_operation""#
+                        )
+                    )
+                ))
+            );
+        }
+
+        #[gtest]
+        fn rejects_a_malformed_payload() {
+            let result = run(
+                "clean_up_table",
+                r#"{"table": 1}"#,
+                &LazyAwsContext::new(None),
+            );
+
+            assert_that!(
+                result,
+                err(all!(
+                    field!(Error.status, eq(&Status::InvalidArguments)),
+                    field!(
+                        Error.message,
+                        starts_with("[athena] could not parse the payload of clean_up_table: ")
+                    )
+                ))
+            );
+        }
+
+        #[gtest]
+        fn parses_the_payload_before_creating_the_aws_clients() {
+            let aws = LazyAwsContext::new(None);
+
+            let _ = run("clean_up_table", r#"{"table": 1}"#, &aws);
+
+            assert_that!(aws.is_created(), eq(false));
+        }
     }
 
-    #[gtest]
-    fn rejects_a_malformed_payload_before_creating_aws_clients() {
-        let aws = LazyAwsContext::new(None);
+    mod result_reader {
+        use super::*;
 
-        let error = run("clean_up_table", r#"{"table": 1}"#, &aws).unwrap_err();
+        #[gtest]
+        fn returns_the_result_as_json_in_one_row() -> googletest::Result<()> {
+            let mut reader = result_reader(&json!({"deleted_objects": 3})).or_fail()?;
 
-        expect_that!(error.status, eq(adbc_core::error::Status::InvalidArguments));
-        expect_that!(aws.is_created(), eq(false));
-    }
+            let batch = reader.next().or_fail()?.or_fail()?;
+            let column = batch
+                .column_by_name(RESULT_COLUMN)
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+                .or_fail()?;
+            assert_that!(batch.num_rows(), eq(1));
+            assert_that!(column.value(0), eq(r#"{"deleted_objects":3}"#));
+            Ok(())
+        }
 
-    #[gtest]
-    fn returns_the_result_as_one_json_row() -> googletest::Result<()> {
-        let mut reader = result_reader(&json!({"deleted_objects": 3})).or_fail()?;
+        #[gtest]
+        fn returns_a_single_batch() -> googletest::Result<()> {
+            let mut reader = result_reader(&json!({})).or_fail()?;
 
-        let batch = reader.next().or_fail()?.or_fail()?;
-        expect_that!(batch.num_rows(), eq(1));
-        let column = batch
-            .column_by_name(RESULT_COLUMN)
-            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-            .or_fail()?;
-        expect_that!(column.value(0), eq(r#"{"deleted_objects":3}"#));
-        expect_that!(reader.next(), none());
-        Ok(())
+            let _ = reader.next();
+
+            assert_that!(reader.next(), none());
+            Ok(())
+        }
     }
 }
