@@ -2,6 +2,8 @@
 //! passes options through to the Athena driver. None of this needs AWS:
 //! opening a connection does, since the Athena driver checks the credentials.
 
+#![allow(clippy::expect_used, clippy::unwrap_used, reason = "a test file")]
+
 use adbc_core::options::{AdbcVersion, OptionDatabase, OptionValue};
 use adbc_core::{Driver, Optionable};
 use adbc_driver_athena_dbt::AdbcDriverAthenaDbtInit;

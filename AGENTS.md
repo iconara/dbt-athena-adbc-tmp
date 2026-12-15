@@ -32,7 +32,8 @@ with subsequent if statements should just use an actual `match`.
 ### Handling `Result`
 
 `unwrap` and `expect` are strictly forbidden, except in tests.
-Prefer `map_err`.
+Prefer `map_err`. Clippy enforces this (`[lints.clippy]` in `Cargo.toml`,
+`clippy.toml`).
 
 ### Using `ErrorHelper`
 

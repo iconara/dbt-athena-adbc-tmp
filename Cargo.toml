@@ -28,3 +28,7 @@ aws-sdk-glue = { version = "1.185.0", default-features = false, features = ["tes
 aws-sdk-s3 = { version = "1", default-features = false, features = ["test-util"] }
 aws-smithy-mocks = "0.3"
 tokio = { version = "1.50.0", features = ["macros", "rt-multi-thread"] }
+
+[lints.clippy]
+expect_used = "deny"
+unwrap_used = "deny"
