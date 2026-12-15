@@ -4,6 +4,7 @@
 //! engine maps them one-to-one.
 
 mod clean_up_table;
+mod expire_glue_table_versions;
 
 use std::sync::Arc;
 
@@ -29,6 +30,11 @@ pub(crate) fn run(name: &str, payload: &str, aws: &LazyAwsContext) -> Result<ser
             let payload = parse_payload(name, payload)?;
             aws.get()?
                 .run(|clients| clean_up_table::run(clients, payload))
+        }
+        expire_glue_table_versions::NAME => {
+            let payload = parse_payload(name, payload)?;
+            aws.get()?
+                .run(|clients| expire_glue_table_versions::run(clients, payload))
         }
         _ => Err(invalid_arguments(format!(
             "unknown dbt operation: {name:?}"
