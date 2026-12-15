@@ -79,9 +79,9 @@ Tests should test only one thing, but this does not necessarily mean that
 there is only one assertion – multiple assertions can be needed to test
 different aspects of the expected outcome.
 
-Use descriptive names for test cases. Use the prefix `test_` and describe the
-expected behavior. For example `test_default_chain_does_not_accept_access_keys`,
-not `test_validate_auth_option_1`. Avoid using "and" in test names – if "and"
+Use descriptive names for test cases that describe the expected behavior,
+without a `test_` prefix. For example `default_chain_does_not_accept_access_keys`,
+not `validate_auth_option_1`. Avoid using "and" in test names – if "and"
 is required, the test probably tests more than one thing.
 
 When the tests of a module cover multiple functions, group the tests in modules
