@@ -1,0 +1,316 @@
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+
+use adbc_core::error::Result;
+use aws_config::{BehaviorVersion, Region};
+use aws_sdk_s3::types::{Delete, ObjectIdentifier};
+use tokio::runtime::Runtime;
+
+use crate::error::{aws, internal, io};
+use crate::s3_location::S3Location;
+
+/// The most keys one `DeleteObjects` request accepts.
+const DELETE_OBJECTS_BATCH_SIZE: usize = 1000;
+
+/// The AWS clients the operations use.
+///
+/// Credentials come from the AWS SDK's default chain; the Athena driver's
+/// `athena.auth.*` options are not applied to these clients yet.
+#[derive(Clone, Debug)]
+pub(crate) struct AwsClients {
+    pub(crate) glue: aws_sdk_glue::Client,
+    pub(crate) s3: aws_sdk_s3::Client,
+}
+
+/// A connection's AWS clients, created on the first operation so that a
+/// connection that only runs SQL never loads an AWS config.
+pub(crate) struct LazyAwsContext {
+    region: Option<String>,
+    context: Mutex<Option<Arc<AwsContext>>>,
+}
+
+impl LazyAwsContext {
+    pub(crate) fn new(region: Option<String>) -> Self {
+        Self {
+            region,
+            context: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn get(&self) -> Result<Arc<AwsContext>> {
+        let mut context = self
+            .context
+            .lock()
+            .map_err(|_| internal("the AWS context lock is poisoned"))?;
+        if let Some(context) = context.as_ref() {
+            return Ok(Arc::clone(context));
+        }
+        let created = Arc::new(AwsContext::new(self.region.clone())?);
+        *context = Some(Arc::clone(&created));
+        Ok(created)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_created(&self) -> bool {
+        self.context.lock().is_ok_and(|context| context.is_some())
+    }
+}
+
+/// A runtime for the AWS calls, and the clients.
+pub(crate) struct AwsContext {
+    /// Always `Some` until dropped.
+    runtime: Option<Runtime>,
+    clients: AwsClients,
+}
+
+impl Drop for AwsContext {
+    /// Shuts the runtime down without waiting: dropping a runtime the usual
+    /// way panics when the connection is closed from async code.
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+impl AwsContext {
+    fn new(region: Option<String>) -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("adbc-athena-dbt")
+            .enable_all()
+            .build()
+            .map_err(|err| internal(format!("could not start a tokio runtime: {err}")))?;
+        let config = run_on(&runtime, async move {
+            let mut loader = aws_config::defaults(BehaviorVersion::latest());
+            if let Some(region) = region {
+                loader = loader.region(Region::new(region));
+            }
+            Ok(loader.load().await)
+        })?;
+        let clients = AwsClients {
+            glue: aws_sdk_glue::Client::new(&config),
+            s3: aws_sdk_s3::Client::new(&config),
+        };
+        Ok(Self {
+            runtime: Some(runtime),
+            clients,
+        })
+    }
+
+    /// Runs `f` with the clients and waits for its result.
+    pub(crate) fn run<T, F, Fut>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(AwsClients) -> Fut,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| internal("the AWS runtime is shut down"))?;
+        run_on(runtime, f(self.clients.clone()))
+    }
+}
+
+/// Runs `future` on `runtime` and blocks the calling thread until it is done.
+///
+/// The future is spawned rather than passed to `Runtime::block_on`, which
+/// panics when the calling thread is itself inside a tokio runtime, as it is
+/// when the driver is called from an async application.
+fn run_on<T, Fut>(runtime: &Runtime, future: Fut) -> Result<T>
+where
+    Fut: Future<Output = Result<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    runtime.spawn(async move {
+        let _ = sender.send(future.await);
+    });
+    receiver
+        .recv()
+        .map_err(|_| internal("an AWS operation stopped without a result"))?
+}
+
+/// Deletes every object under `location`, treated as a directory: a location
+/// `s3://b/t/orders` deletes `t/orders/...` but not `t/orders_v2/...`.
+///
+/// Returns the number of objects deleted. Fails on the first object S3 does
+/// not delete, after the rest of its batch has been attempted.
+pub(crate) async fn delete_prefix(s3: &aws_sdk_s3::Client, location: &S3Location) -> Result<u64> {
+    let prefix = location.directory_prefix()?;
+    let mut pages = s3
+        .list_objects_v2()
+        .bucket(&location.bucket)
+        .prefix(&prefix)
+        .into_paginator()
+        .send();
+    let mut keys = Vec::new();
+    let mut deleted = 0;
+    while let Some(page) = pages.next().await {
+        let page = page.map_err(|err| aws(&format!("could not list {location}"), err))?;
+        keys.extend(
+            page.contents()
+                .iter()
+                .filter_map(|o| o.key())
+                .map(str::to_string),
+        );
+        while keys.len() >= DELETE_OBJECTS_BATCH_SIZE {
+            let batch: Vec<String> = keys.drain(..DELETE_OBJECTS_BATCH_SIZE).collect();
+            deleted += delete_objects(s3, &location.bucket, batch).await?;
+        }
+    }
+    if !keys.is_empty() {
+        deleted += delete_objects(s3, &location.bucket, keys).await?;
+    }
+    Ok(deleted)
+}
+
+async fn delete_objects(s3: &aws_sdk_s3::Client, bucket: &str, keys: Vec<String>) -> Result<u64> {
+    let count = keys.len() as u64;
+    let objects = keys
+        .into_iter()
+        .map(|key| ObjectIdentifier::builder().key(key).build())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|err| internal(format!("could not build a DeleteObjects request: {err}")))?;
+    let delete = Delete::builder()
+        .set_objects(Some(objects))
+        .quiet(true)
+        .build()
+        .map_err(|err| internal(format!("could not build a DeleteObjects request: {err}")))?;
+    let output = s3
+        .delete_objects()
+        .bucket(bucket)
+        .delete(delete)
+        .send()
+        .await
+        .map_err(|err| aws(&format!("could not delete objects in s3://{bucket}"), err))?;
+    let errors = output.errors();
+    if let Some(first) = errors.first() {
+        return Err(io(format!(
+            "could not delete {} of {count} objects in s3://{bucket}, first s3://{bucket}/{}: {} {}",
+            errors.len(),
+            first.key().unwrap_or_default(),
+            first.code().unwrap_or_default(),
+            first.message().unwrap_or_default(),
+        )));
+    }
+    Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_sdk_s3::operation::delete_objects::DeleteObjectsOutput;
+    use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
+    use aws_sdk_s3::types::{Error as S3Error, Object};
+    use aws_smithy_mocks::{RuleMode, mock, mock_client};
+    use googletest::prelude::*;
+
+    fn page(first: usize, count: usize, next: Option<&str>) -> ListObjectsV2Output {
+        let objects = (first..first + count)
+            .map(|i| {
+                Object::builder()
+                    .key(format!("t/orders/{i}.parquet"))
+                    .build()
+            })
+            .collect();
+        ListObjectsV2Output::builder()
+            .set_contents(Some(objects))
+            .set_is_truncated(Some(next.is_some()))
+            .set_next_continuation_token(next.map(str::to_string))
+            .build()
+    }
+
+    fn batch_of(
+        len: usize,
+    ) -> impl Fn(&aws_sdk_s3::operation::delete_objects::DeleteObjectsInput) -> bool {
+        move |r| r.delete().is_some_and(|d| d.objects().len() == len)
+    }
+
+    fn location() -> S3Location {
+        S3Location::parse("s3://bucket/t/orders").expect("a valid location")
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn deletes_in_batches_of_1000_across_pages() -> googletest::Result<()> {
+        let list = mock!(aws_sdk_s3::Client::list_objects_v2)
+            .sequence()
+            .output(|| page(0, 700, Some("p2")))
+            .output(|| page(700, 700, None))
+            .build();
+        let full_batch = mock!(aws_sdk_s3::Client::delete_objects)
+            .match_requests(batch_of(1000))
+            .then_output(|| DeleteObjectsOutput::builder().build());
+        let rest = mock!(aws_sdk_s3::Client::delete_objects)
+            .match_requests(batch_of(400))
+            .then_output(|| DeleteObjectsOutput::builder().build());
+        let s3 = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&list, &full_batch, &rest]);
+
+        let deleted = delete_prefix(&s3, &location()).await.or_fail()?;
+
+        expect_that!(deleted, eq(1400));
+        expect_that!(list.num_calls(), eq(2));
+        expect_that!(full_batch.num_calls(), eq(1));
+        expect_that!(rest.num_calls(), eq(1));
+        Ok(())
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn deletes_nothing_under_an_empty_prefix() -> googletest::Result<()> {
+        let list = mock!(aws_sdk_s3::Client::list_objects_v2)
+            .then_output(|| ListObjectsV2Output::builder().build());
+        let s3 = mock_client!(aws_sdk_s3, [&list]);
+
+        expect_that!(delete_prefix(&s3, &location()).await, ok(eq(&0)));
+        Ok(())
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn fails_on_objects_s3_did_not_delete() {
+        let list = mock!(aws_sdk_s3::Client::list_objects_v2).then_output(|| page(0, 2, None));
+        let delete = mock!(aws_sdk_s3::Client::delete_objects).then_output(|| {
+            DeleteObjectsOutput::builder()
+                .errors(
+                    S3Error::builder()
+                        .key("t/orders/1.parquet")
+                        .code("AccessDenied")
+                        .message("Access Denied")
+                        .build(),
+                )
+                .build()
+        });
+        let s3 = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&list, &delete]);
+
+        let result = delete_prefix(&s3, &location()).await;
+
+        expect_that!(
+            result,
+            err(field!(
+                adbc_core::error::Error.message,
+                all!(
+                    contains_substring("1 of 2"),
+                    contains_substring("t/orders/1.parquet"),
+                    contains_substring("AccessDenied")
+                )
+            ))
+        );
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn runs_operations_from_inside_a_tokio_runtime() -> googletest::Result<()> {
+        let aws = LazyAwsContext::new(Some("eu-west-1".into()));
+
+        let context = aws.get().or_fail()?;
+        let region = context
+            .run(|clients| async move { Ok(clients.s3.config().region().map(|r| r.to_string())) });
+
+        expect_that!(region, ok(some(eq("eu-west-1"))));
+        expect_that!(aws.is_created(), eq(true));
+        Ok(())
+    }
+}

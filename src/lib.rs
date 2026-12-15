@@ -7,11 +7,13 @@
 //! that operation instead of its SQL, and returns its JSON result as one row
 //! with one utf8 column, `result`. See `README.md` for the operations.
 
+mod aws;
 mod connection;
 mod database;
 mod driver;
 mod error;
 mod operations;
+mod s3_location;
 mod statement;
 
 pub use connection::DbtConnection;

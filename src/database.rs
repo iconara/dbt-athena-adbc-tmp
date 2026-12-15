@@ -5,6 +5,7 @@ use adbc_driver_manager::ManagedDatabase;
 
 use crate::connection::DbtConnection;
 
+const OPTION_REGION: &str = "athena.aws.region";
 pub struct DbtDatabase {
     inner: ManagedDatabase,
 }
@@ -12,6 +13,15 @@ pub struct DbtDatabase {
 impl DbtDatabase {
     pub(crate) fn new(inner: ManagedDatabase) -> Self {
         Self { inner }
+    }
+
+    /// The region the Athena driver was configured with, whether set directly
+    /// or through the URI. `None` lets the AWS SDK resolve it.
+    fn region(&self) -> Option<String> {
+        self.inner
+            .get_option_string(OptionDatabase::Other(OPTION_REGION.into()))
+            .ok()
+            .filter(|region| !region.is_empty())
     }
 }
 
@@ -52,6 +62,7 @@ impl Database for DbtDatabase {
     ) -> Result<Self::ConnectionType> {
         Ok(DbtConnection::new(
             self.inner.new_connection_with_opts(opts)?,
+            self.region(),
         ))
     }
 }

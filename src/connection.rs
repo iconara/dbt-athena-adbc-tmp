@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use adbc_core::error::Result;
 use adbc_core::options::{InfoCode, ObjectDepth, OptionConnection, OptionValue};
@@ -7,15 +8,20 @@ use adbc_driver_manager::ManagedConnection;
 use arrow_array::RecordBatchReader;
 use arrow_schema::Schema;
 
+use crate::aws::LazyAwsContext;
 use crate::statement::DbtStatement;
 
 pub struct DbtConnection {
     inner: ManagedConnection,
+    aws: Arc<LazyAwsContext>,
 }
 
 impl DbtConnection {
-    pub(crate) fn new(inner: ManagedConnection) -> Self {
-        Self { inner }
+    pub(crate) fn new(inner: ManagedConnection, region: Option<String>) -> Self {
+        Self {
+            inner,
+            aws: Arc::new(LazyAwsContext::new(region)),
+        }
     }
 }
 
@@ -47,7 +53,10 @@ impl Connection for DbtConnection {
     type StatementType = DbtStatement;
 
     fn new_statement(&mut self) -> Result<Self::StatementType> {
-        Ok(DbtStatement::new(self.inner.new_statement()?))
+        Ok(DbtStatement::new(
+            self.inner.new_statement()?,
+            Arc::clone(&self.aws),
+        ))
     }
 
     fn cancel(&mut self) -> Result<()> {

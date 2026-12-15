@@ -1,4 +1,9 @@
 //! The dbt operations a statement runs in place of its SQL.
+//!
+//! Names and semantics follow dbt-athena's adapter methods, so that the dbt
+//! engine maps them one-to-one.
+
+mod clean_up_table;
 
 use std::sync::Arc;
 
@@ -7,6 +12,7 @@ use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchReader, StringArr
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use serde::de::DeserializeOwned;
 
+use crate::aws::LazyAwsContext;
 use crate::error::{internal, invalid_arguments};
 
 /// The name of the column that holds an operation's JSON result.
@@ -14,15 +20,23 @@ pub(crate) const RESULT_COLUMN: &str = "result";
 
 /// Runs the operation `name` with its JSON `payload` and returns its JSON
 /// result.
-pub(crate) fn run(name: &str, payload: &str) -> Result<serde_json::Value> {
-    let _ = payload;
-    Err(invalid_arguments(format!(
-        "unknown dbt operation: {name:?}"
-    )))
+///
+/// The payload is parsed before the AWS clients are created, so a malformed
+/// payload fails without AWS.
+pub(crate) fn run(name: &str, payload: &str, aws: &LazyAwsContext) -> Result<serde_json::Value> {
+    match name {
+        clean_up_table::NAME => {
+            let payload = parse_payload(name, payload)?;
+            aws.get()?
+                .run(|clients| clean_up_table::run(clients, payload))
+        }
+        _ => Err(invalid_arguments(format!(
+            "unknown dbt operation: {name:?}"
+        ))),
+    }
 }
 
 /// Deserializes an operation's payload.
-#[allow(dead_code)]
 pub(crate) fn parse_payload<T: DeserializeOwned>(name: &str, payload: &str) -> Result<T> {
     serde_json::from_str(payload)
         .map_err(|err| invalid_arguments(format!("invalid payload for {name}: {err}")))
@@ -56,10 +70,20 @@ mod tests {
 
     #[gtest]
     fn rejects_an_unknown_operation() {
-        let error = run("no_such_operation", "{}").unwrap_err();
+        let error = run("no_such_operation", "{}", &LazyAwsContext::new(None)).unwrap_err();
 
         expect_that!(error.status, eq(adbc_core::error::Status::InvalidArguments));
         expect_that!(error.message, contains_substring("no_such_operation"));
+    }
+
+    #[gtest]
+    fn rejects_a_malformed_payload_before_creating_aws_clients() {
+        let aws = LazyAwsContext::new(None);
+
+        let error = run("clean_up_table", r#"{"table": 1}"#, &aws).unwrap_err();
+
+        expect_that!(error.status, eq(adbc_core::error::Status::InvalidArguments));
+        expect_that!(aws.is_created(), eq(false));
     }
 
     #[gtest]

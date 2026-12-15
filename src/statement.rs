@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use adbc_core::error::Result;
 use adbc_core::options::{OptionStatement, OptionValue};
 use adbc_core::{Optionable, PartitionedResult, Statement};
@@ -5,6 +7,7 @@ use adbc_driver_manager::ManagedStatement;
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::Schema;
 
+use crate::aws::LazyAwsContext;
 use crate::error::{invalid_arguments, invalid_state};
 use crate::operations;
 
@@ -69,19 +72,21 @@ impl OperationOptions {
 pub struct DbtStatement {
     inner: ManagedStatement,
     operation: OperationOptions,
+    aws: Arc<LazyAwsContext>,
 }
 
 impl DbtStatement {
-    pub(crate) fn new(inner: ManagedStatement) -> Self {
+    pub(crate) fn new(inner: ManagedStatement, aws: Arc<LazyAwsContext>) -> Self {
         Self {
             inner,
             operation: OperationOptions::default(),
+            aws,
         }
     }
 
     fn run_operation(&self) -> Option<Result<serde_json::Value>> {
         let (name, payload) = self.operation.selected()?;
-        Some(operations::run(name, payload))
+        Some(operations::run(name, payload, &self.aws))
     }
 }
 

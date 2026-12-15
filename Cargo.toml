@@ -24,3 +24,7 @@ serde_json = "1"
 [dev-dependencies]
 googletest = "0.14.4"
 rstest = "0.28"
+aws-sdk-glue = { version = "1.185.0", default-features = false, features = ["test-util"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["test-util"] }
+aws-smithy-mocks = "0.3"
+tokio = { version = "1.50.0", features = ["macros", "rt-multi-thread"] }
