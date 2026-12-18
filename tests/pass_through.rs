@@ -21,7 +21,7 @@
 use adbc_core::error::{Error, Status};
 use adbc_core::options::{AdbcVersion, OptionDatabase, OptionValue};
 use adbc_core::{Driver, Optionable};
-use adbc_driver_athena_dbt::AdbcDriverAthenaDbtInit;
+use adbc_driver_dbt_athena::AdbcDriverDbtAthenaInit;
 use adbc_driver_manager::{ManagedDatabase, ManagedDriver};
 use adbc_ffi::FFI_AdbcDriverInitFunc;
 use googletest::prelude::*;
@@ -29,7 +29,7 @@ use rstest::{fixture, rstest};
 
 #[fixture]
 fn driver() -> ManagedDriver {
-    let init: FFI_AdbcDriverInitFunc = AdbcDriverAthenaDbtInit;
+    let init: FFI_AdbcDriverInitFunc = AdbcDriverDbtAthenaInit;
     ManagedDriver::load_static(&init, AdbcVersion::V110).expect("the wrapper loads")
 }
 

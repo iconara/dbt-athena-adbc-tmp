@@ -95,7 +95,7 @@ impl AwsContext {
     fn new(region: Option<String>) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
-            .thread_name("adbc-athena-dbt")
+            .thread_name("dbt-athena-adbc")
             .enable_all()
             .build()
             .map_err(|err| {

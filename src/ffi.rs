@@ -32,7 +32,7 @@ use crate::DbtDriver;
 /// must be null or point to a valid `AdbcError`.
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn AdbcDriverAthenaDbtInit(
+pub unsafe extern "C" fn AdbcDriverDbtAthenaInit(
     version: std::os::raw::c_int,
     driver: *mut std::os::raw::c_void,
     error: *mut FFI_AdbcError,

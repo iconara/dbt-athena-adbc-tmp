@@ -12,14 +12,15 @@
   See the License for the specific language governing permissions and
   limitations under the License. -->
 
-# adbc_driver_athena_dbt
+# dbt-athena-adbc
 
 An ADBC driver that wraps the [Amazon Athena ADBC driver](https://github.com/adbc-drivers/amazon-athena)
 (`rust/v0.1.1`) and adds the catalog and storage operations dbt needs that
 Athena SQL does not provide, such as deleting a Hive table's S3 data when the
 table is dropped.
 
-The library's entrypoint is `AdbcDriverAthenaDbtInit`.
+The library is `adbc_driver_dbt_athena`, and its entrypoint is
+`AdbcDriverDbtAthenaInit`.
 
 ## Operations
 

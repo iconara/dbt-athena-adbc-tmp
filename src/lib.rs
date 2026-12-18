@@ -42,4 +42,4 @@ pub use statement::{DbtStatement, OPTION_OPERATION, OPTION_OPERATION_PAYLOAD};
 #[cfg(not(test))]
 mod ffi;
 #[cfg(not(test))]
-pub use ffi::AdbcDriverAthenaDbtInit;
+pub use ffi::AdbcDriverDbtAthenaInit;

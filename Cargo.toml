@@ -13,12 +13,12 @@
 # limitations under the License.
 
 [package]
-name = "athena-dbt-v2-adapter"
+name = "dbt-athena-adbc"
 version = "0.1.0"
 edition = "2024"
 
 [lib]
-name = "adbc_driver_athena_dbt"
+name = "adbc_driver_dbt_athena"
 crate-type = ["lib", "cdylib"]
 
 [dependencies]
